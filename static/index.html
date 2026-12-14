@@ -114,13 +114,13 @@
         merchant:{merchant_id:"m_005_pizzajunction_restaurant_delhi",category_slug:"restaurants",identity:{name:"SK Pizza Junction",owner_first_name:"Suresh",city:"Delhi",locality:"Sant Nagar",languages:["en","hi"]},performance:{window_days:30,views:2200,calls:12,directions:38,ctr:0.02,leads:4},offers:[{id:"o_skpz_001",title:"Buy 1 Pizza Get 1 Free (Tue-Thu)",status:"active"},],review_themes:[{theme:"delivery_late",sentiment:"neg",occurrences_30d:4,common_quote:"took 50 mins for a 15 min ride"}]},
         trigger:{id:"demo_review_theme",scope:"merchant",kind:"review_theme_emerged",source:"internal",merchant_id:"m_005_pizzajunction_restaurant_delhi",payload:{theme:"delivery_late",occurrences_30d:4,trend:"rising",common_quote:"took 50 mins for a 15 min ride"},urgency:3,suppression_key:"demo:review:late_delivery",expires_at:"2026-12-31T23:59:59Z"}
       },
-      recall: {
+    recall: {
         hint: "A customer reminder uses the supplied service and appointment options.",
         chips: ["Dentists · customer-facing", "Customer: Priya", "Trigger: recall due"],
         category:{slug:"dentists",display_name:"Dentists",voice:{tone:"peer_clinical",register:"respectful_collegial"}},
         merchant:{merchant_id:"m_001_drmeera_dentist_delhi",category_slug:"dentists",identity:{name:"Dr. Meera's Dental Clinic",owner_first_name:"Meera",city:"Delhi",locality:"Lajpat Nagar",languages:["en","hi"]}},
-        trigger:{id:"demo_recall_due",scope:"customer",kind:"recall_due",source:"internal",merchant_id:"m_001_drmeera_dentist_delhi",customer_id:"c_001_priya_for_m001",payload:{service_due:"6_month_cleaning",last_service_date:"2026-05-12",due_date:"2026-11-12",available_slots:[{iso:"2026-11-05T18:00:00+05:30",label:"Wed 5 Nov, 6pm"},{iso:"2026-11-06T17:00:00+05:30",label:"Thu 6 Nov, 5pm"}]},urgency:3,suppression_key:"demo:recall:priya",expires_at:"2026-12-31T23:59:59Z"},
-        customer:{customer_id:"c_001_priya_for_m001",merchant_id:"m_001_drmeera_dentist_delhi",identity:{name:"Priya",language_pref:"hi-en mix"},relationship:{first_visit:"2025-11-04",last_visit:"2026-05-12",visits_total:4,services_received:["cleaning","cleaning","whitening","cleaning"]},state:"lapsed_soft",preferences:{preferred_slots:"weekday_evening",channel:"whatsapp",reminder_opt_in:true},consent:{opted_in_at:"2025-11-04",scope:["recall_reminders","appointment_reminders"]}}
+        trigger:{id:"demo_recall_due",scope:"customer",kind:"recall_due",source:"internal",merchant_id:"m_001_drmeera_dentist_delhi",customer_id:"c_001_priya_for_m001",payload:{service_due:"6_month_cleaning",available_slots:[]},urgency:3,suppression_key:"demo:recall:priya"},
+        customer:{customer_id:"c_001_priya_for_m001",merchant_id:"m_001_drmeera_dentist_delhi",identity:{name:"Priya",language_pref:"hi-en mix"},relationship:{first_visit:"2025-11-04",visits_total:4,services_received:["cleaning","cleaning","whitening","cleaning"]},state:"lapsed_soft",preferences:{preferred_slots:"weekday_evening",channel:"whatsapp",reminder_opt_in:true},consent:{opted_in_at:"2025-11-04",scope:["recall_reminders","appointment_reminders"]}}
       }
     };
     const count = (v) => new Intl.NumberFormat().format(v || 0);
@@ -132,14 +132,42 @@
         if(!response.ok) throw new Error("API returned "+response.status);
         const data=await response.json(), loaded=data.contexts_loaded||{};
         $("categoryCount").textContent=count(loaded.category); $("merchantCount").textContent=count(loaded.merchant); $("customerCount").textContent=count(loaded.customer); $("triggerCount").textContent=count(loaded.trigger);
-        dot.className="dot live"; refresh.className="dot live"; $("statusText").textContent="API online";
+        const stateReady=data.stateful_api_ready!==false;
+        dot.className=stateReady?"dot live":"dot down"; refresh.className=stateReady?"dot live":"dot down";
+        $("statusText").textContent=stateReady?"API online":"Shared storage required";
         const d=new Date(); $("lastUpdated").textContent="Updated "+d.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})+" · uptime "+Math.floor((data.uptime_seconds||0)/60)+"m";
       } catch(error) {
         dot.className="dot down"; refresh.className="dot down"; $("statusText").textContent="API unavailable"; $("lastUpdated").textContent="Could not refresh status";
         ["categoryCount","merchantCount","customerCount","triggerCount"].forEach(id=>$(id).textContent="—");
       }
     }
-    function selected(){return scenarios[$("scenario").value];}
+    function indiaDate(date=new Date()){
+      const parts=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Kolkata",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(date).map(part=>[part.type,part.value]));
+      return new Date(Date.UTC(Number(parts.year),Number(parts.month)-1,Number(parts.day)));
+    }
+    const dateText=(date)=>date.toISOString().slice(0,10);
+    function addCalendarMonths(date,amount){
+      const target=new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+amount,1));
+      const lastDay=new Date(Date.UTC(target.getUTCFullYear(),target.getUTCMonth()+1,0)).getUTCDate();
+      return new Date(Date.UTC(target.getUTCFullYear(),target.getUTCMonth(),Math.min(date.getUTCDate(),lastDay)));
+    }
+    function addCalendarDays(date,amount){return new Date(Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),date.getUTCDate()+amount));}
+    function recallSlot(date,hour){
+      const weekday=new Intl.DateTimeFormat("en-GB",{timeZone:"UTC",weekday:"short",day:"numeric",month:"short"}).format(date).replace(",","");
+      const iso=dateText(date)+"T"+String(hour).padStart(2,"0")+":00:00+05:30";
+      return {iso,label:weekday+", "+(hour===18?"6pm":"5pm")};
+    }
+    function selected(){
+      const scenario=scenarios[$("scenario").value];
+      if($("scenario").value!=="recall") return scenario;
+      const dueDate=indiaDate(), lastService=addCalendarMonths(dueDate,-6), firstSlot=addCalendarDays(dueDate,1), secondSlot=addCalendarDays(dueDate,2);
+      const expiry=addCalendarDays(dueDate,30);
+      return {
+        ...scenario,
+        trigger:{...scenario.trigger,expires_at:dateText(expiry)+"T23:59:59Z",payload:{...scenario.trigger.payload,last_service_date:dateText(lastService),due_date:dateText(dueDate),available_slots:[recallSlot(firstSlot,18),recallSlot(secondSlot,17)]}},
+        customer:{...scenario.customer,relationship:{...scenario.customer.relationship,last_visit:dateText(lastService)}}
+      };
+    }
     function updateScenario(){
       const s=selected(); $("scenarioHint").textContent=s.hint;
       $("contextChips").innerHTML=s.chips.map(x=>`<span class="chip">${x}</span>`).join("");

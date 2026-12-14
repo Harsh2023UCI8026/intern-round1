@@ -16,7 +16,17 @@ After the first deployment, verify these routes on the deployment's base URL:
 
 Set `TEAM_CONTACT_EMAIL` in Vercel project settings if you want it shown by `/v1/metadata`. The dashboard is available at `/` and previews use `POST /v1/preview`.
 
-**State limitation:** the bot currently stores contexts and conversations in process memory. Vercel Functions may scale to more than one instance or restart an instance, so memory state is not guaranteed to be shared or durable. `VERA_STATE_DB` is for local single-process use only; Vercel's filesystem is ephemeral. The API can deploy and smoke-test on Vercel, but a reliable 60-minute challenge run needs a shared external state store before evaluation.
+### Shared state on Vercel
+
+The challenge API keeps contexts, conversations, dedupe history, and opt-out state. Vercel instances do not share Python process memory, so connect an Upstash Redis database before using the stateful challenge routes:
+
+1. In the Vercel project, add the Upstash Redis integration from the Marketplace and connect a database.
+2. Ensure the project has `KV_REST_API_URL` and `KV_REST_API_TOKEN` for Production (the integration supplies these names). The app also accepts `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+3. Redeploy, then check `/v1/healthz`. It should report `state_storage: "upstash_redis"` and `stateful_api_ready: true`.
+
+The API serializes state access with a short Redis lock so context pushes, ticks, and replies read and write the same snapshot across function instances. If Vercel has no shared store configured, the dashboard reports **Shared storage required** and `/v1/context`, `/v1/tick`, and `/v1/reply` return `503` rather than accepting state that could disappear or become inconsistent. `VERA_STATE_DB` is for local single-process development only; Vercel's filesystem is ephemeral.
+
+The destructive `POST /v1/teardown` route is omitted from OpenAPI and returns `404` unless `VERA_TEARDOWN_TOKEN` is configured and sent as `Authorization: Bearer <token>`. Leave it unset in Production to disable teardown.
 
 ## Run locally
 
@@ -25,7 +35,7 @@ python -m pip install -r requirements.txt
 python -m uvicorn bot:app --host 127.0.0.1 --port 8080
 ```
 
-Open `http://127.0.0.1:8080/` for the dashboard. With the API running, `python self_test.py` checks the HTTP routes, full context load, trigger selection, reply flows, and teardown. The optional judge simulator calls Gemini and may use your provider quota; it is not required to run the bot.
+Open `http://127.0.0.1:8080/` for the dashboard. For local integration checks, start the API and the test process with the same `VERA_TEARDOWN_TOKEN` set; `python self_test.py` checks the HTTP routes, full context load, trigger selection, reply flows, and authenticated teardown. `python shared_state_test.py` starts two local API instances and a Redis REST mock to verify state sharing and teardown protection across instances. The optional judge simulator calls Gemini and may use your provider quota; it is not required to run the bot.
 
 ## Challenge data and submission file
 

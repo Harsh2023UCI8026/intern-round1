@@ -9,9 +9,11 @@ BASE = os.environ.get("BOT_URL", "http://127.0.0.1:8080").rstrip("/")
 DATA = Path(__file__).parent / "challenge_bundle" / "expanded"
 
 
-def request(path, payload=None):
+def request(path, payload=None, headers=None):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(BASE + path, data=data, headers={"Content-Type": "application/json"} if data else {})
+    request_headers = {"Content-Type": "application/json"} if data is not None else {}
+    request_headers.update(headers or {})
+    req = urllib.request.Request(BASE + path, data=data, headers=request_headers)
     try:
         with urllib.request.urlopen(req, timeout=10) as response:
             return response.status, json.loads(response.read())
@@ -34,11 +36,19 @@ def read(path):
 
 
 def main():
-    request("/v1/teardown", {})
+    token = os.environ.get("VERA_TEARDOWN_TOKEN", "").strip()
+    check(bool(token), "set VERA_TEARDOWN_TOKEN in both the API and self-test environment")
+    code, _ = request("/v1/teardown", {})
+    check(code == 404, "unauthorized teardown is hidden")
+    auth = {"Authorization": f"Bearer {token}"}
+    code, result = request("/v1/teardown", {}, auth)
+    check(code == 200 and result["cleared"], "authenticated setup teardown")
     code, html = request_text("/")
     check(code == 200 and "Message preview lab" in html, "interactive dashboard")
     code, body = request("/v1/healthz")
-    check(code == 200 and body["status"] == "ok", "healthz")
+    check(code == 200 and body["status"] == "ok" and body["stateful_api_ready"], "healthz and state storage readiness")
+    code, openapi = request_text("/openapi.json")
+    check(code == 200 and "/v1/teardown" not in openapi, "teardown omitted from OpenAPI")
     code, body = request("/v1/metadata")
     check(code == 200 and body["version"] == "1.1.0", "metadata")
 
@@ -91,10 +101,10 @@ def main():
     _, curveball = request("/v1/reply", {**base_reply, "conversation_id": "self-curveball", "message": "Can you file my GST?"})
     check(curveball["action"] == "send", "curveball redirect")
 
-    code, result = request("/v1/teardown", {})
+    code, result = request("/v1/teardown", {}, auth)
     check(code == 200 and result["cleared"], "teardown")
     check(request("/v1/healthz")[1]["contexts_loaded"] == {"category": 0, "merchant": 0, "customer": 0, "trigger": 0}, "teardown clears context")
-    print(f"PASS: dashboard, health/metadata, {len(pushed)} context pushes, stateless preview, version and scope validation, {len(triggers)} trigger candidates ({len(actions)} actions returned), reply flows, teardown.")
+    print(f"PASS: dashboard, ready health/metadata, protected teardown, hidden teardown schema, {len(pushed)} context pushes, stateless preview, version and scope validation, {len(triggers)} trigger candidates ({len(actions)} actions returned), reply flows, teardown.")
 
 
 if __name__ == "__main__":

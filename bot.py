@@ -1,11 +1,15 @@
 """Deterministic, context-grounded Vera challenge bot API."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import secrets
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 from difflib import SequenceMatcher
 from datetime import datetime, timezone
 from math import isfinite
@@ -13,7 +17,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -28,6 +32,40 @@ merchant_auto_reply_counts: dict[str, int] = {}
 _lock = RLock()
 _state_db_setting = os.getenv("VERA_STATE_DB", "").strip()
 STATE_DB_PATH = Path(_state_db_setting).expanduser().resolve() if _state_db_setting else None
+IS_VERCEL = os.getenv("VERCEL", "").strip() == "1"
+KV_REST_API_URL = (os.getenv("KV_REST_API_URL") or os.getenv("UPSTASH_REDIS_REST_URL") or "").strip().rstrip("/")
+KV_REST_API_TOKEN = (os.getenv("KV_REST_API_TOKEN") or os.getenv("UPSTASH_REDIS_REST_TOKEN") or "").strip()
+SHARED_STATE_READY = bool(KV_REST_API_URL and KV_REST_API_TOKEN)
+STATE_KEY = os.getenv("VERA_STATE_KEY", "magicpin:vera:state:v1").strip() or "magicpin:vera:state:v1"
+STATE_LOCK_KEY = f"{STATE_KEY}:lock"
+SHARED_STATE_PATHS = {"/v1/context", "/v1/tick", "/v1/reply", "/v1/healthz", "/v1/teardown"}
+MUTATING_STATE_PATHS = {"/v1/context", "/v1/tick", "/v1/reply", "/v1/teardown"}
+_LOCK_RELEASE_SCRIPT = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+
+
+class SharedStateError(RuntimeError):
+    """Raised when the shared Redis store cannot safely serve a request."""
+
+
+def _redis_command_sync(*command: str) -> Any:
+    request = urllib.request.Request(
+        KV_REST_API_URL,
+        data=json.dumps(command, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {KV_REST_API_TOKEN}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, json.JSONDecodeError) as error:
+        raise SharedStateError("Shared state store request failed") from error
+    if not isinstance(result, dict) or result.get("error"):
+        raise SharedStateError("Shared state store returned an error")
+    return result.get("result")
+
+
+async def _redis_command(*command: str) -> Any:
+    return await asyncio.to_thread(_redis_command_sync, *command)
 
 
 def _state_snapshot() -> dict[str, Any]:
@@ -45,6 +83,41 @@ def _state_snapshot() -> dict[str, Any]:
         "suppressed_customers": sorted(suppressed_customers),
         "merchant_auto_reply_counts": merchant_auto_reply_counts,
     }
+
+
+def _restore_state(snapshot: dict[str, Any]) -> None:
+    if not isinstance(snapshot, dict):
+        raise ValueError("saved state must be a JSON object")
+    contexts.clear()
+    conversations.clear()
+    sent_by_merchant.clear()
+    suppressed_merchants.clear()
+    suppressed_customers.clear()
+    merchant_auto_reply_counts.clear()
+    for entry in snapshot.get("contexts", []):
+        scope = entry.get("scope")
+        context_id = entry.get("context_id")
+        if scope not in SCOPES or not isinstance(context_id, str):
+            raise ValueError("saved context has an invalid key")
+        contexts[(scope, context_id)] = {
+            "version": entry["version"],
+            "payload": entry["payload"],
+            "delivered_at": entry["delivered_at"],
+        }
+    conversations.update(snapshot.get("conversations", {}))
+    sent_by_merchant.update({
+        str(merchant_id): [
+            (float(entry[0]), str(entry[1]), str(entry[2]), str(entry[3]))
+            for entry in entries
+        ]
+        for merchant_id, entries in snapshot.get("sent_by_merchant", {}).items()
+    })
+    suppressed_merchants.update(snapshot.get("suppressed_merchants", []))
+    suppressed_customers.update(snapshot.get("suppressed_customers", []))
+    merchant_auto_reply_counts.update({
+        str(key): int(value)
+        for key, value in snapshot.get("merchant_auto_reply_counts", {}).items()
+    })
 
 
 def _connect_state_db() -> sqlite3.Connection:
@@ -71,32 +144,8 @@ def _load_persisted_state() -> None:
         if row is None:
             return
         snapshot = json.loads(row[0])
-        if not isinstance(snapshot, dict):
-            raise ValueError("saved state must be a JSON object")
-        for entry in snapshot.get("contexts", []):
-            scope = entry.get("scope")
-            context_id = entry.get("context_id")
-            if scope not in SCOPES or not isinstance(context_id, str):
-                raise ValueError("saved context has an invalid key")
-            contexts[(scope, context_id)] = {
-                "version": entry["version"],
-                "payload": entry["payload"],
-                "delivered_at": entry["delivered_at"],
-            }
-        conversations.update(snapshot.get("conversations", {}))
-        sent_by_merchant.update({
-            str(merchant_id): [
-                (float(entry[0]), str(entry[1]), str(entry[2]), str(entry[3]))
-                for entry in entries
-            ]
-            for merchant_id, entries in snapshot.get("sent_by_merchant", {}).items()
-        })
-        suppressed_merchants.update(snapshot.get("suppressed_merchants", []))
-        suppressed_customers.update(snapshot.get("suppressed_customers", []))
-        merchant_auto_reply_counts.update({
-            str(key): int(value)
-            for key, value in snapshot.get("merchant_auto_reply_counts", {}).items()
-        })
+        with _lock:
+            _restore_state(snapshot)
     except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise RuntimeError(f"Could not load persisted Vera state from {STATE_DB_PATH}") from error
     finally:
@@ -131,7 +180,8 @@ def _clear_persisted_state_locked() -> None:
         connection.close()
 
 
-_load_persisted_state()
+if not SHARED_STATE_READY and not IS_VERCEL:
+    _load_persisted_state()
 
 app = FastAPI(title="Magicpin Vera Bot", version="1.1.0")
 UI_FILE = Path(__file__).parent / "static" / "index.html"
@@ -139,13 +189,48 @@ UI_FILE = Path(__file__).parent / "static" / "index.html"
 
 @app.middleware("http")
 async def persist_mutating_state(request, call_next):
+    path = request.url.path
+    if path in SHARED_STATE_PATHS and SHARED_STATE_READY:
+        token = secrets.token_urlsafe(24)
+        lock_deadline = time.monotonic() + 8
+        acquired = False
+        try:
+            while time.monotonic() < lock_deadline:
+                if await _redis_command("SET", STATE_LOCK_KEY, token, "NX", "PX", "60000") == "OK":
+                    acquired = True
+                    break
+                await asyncio.sleep(0.05)
+            if not acquired:
+                raise SharedStateError("Timed out waiting for the shared state lock")
+            raw = await _redis_command("GET", STATE_KEY)
+            with _lock:
+                _restore_state(json.loads(raw) if raw else {})
+            response = await call_next(request)
+            if request.method == "POST" and path in MUTATING_STATE_PATHS and response.status_code < 400:
+                with _lock:
+                    snapshot = json.dumps(_state_snapshot(), ensure_ascii=False, allow_nan=False)
+                await _redis_command("SET", STATE_KEY, snapshot)
+            return response
+        except (SharedStateError, OSError, TypeError, ValueError, json.JSONDecodeError):
+            return JSONResponse(status_code=503, content={"detail": "Shared state is temporarily unavailable."})
+        finally:
+            if acquired:
+                try:
+                    await _redis_command("EVAL", _LOCK_RELEASE_SCRIPT, "1", STATE_LOCK_KEY, token)
+                except SharedStateError:
+                    pass
+
+    if IS_VERCEL and request.method == "POST" and path in {"/v1/context", "/v1/tick", "/v1/reply"}:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Shared state is not configured. Connect Upstash Redis before using stateful challenge endpoints."},
+        )
+
     response = await call_next(request)
-    if STATE_DB_PATH is not None and request.method == "POST" and request.url.path in {
-        "/v1/context", "/v1/tick", "/v1/reply", "/v1/teardown",
-    }:
+    if STATE_DB_PATH is not None and not IS_VERCEL and request.method == "POST" and path in MUTATING_STATE_PATHS and response.status_code < 400:
         try:
             with _lock:
-                if request.url.path == "/v1/teardown":
+                if path == "/v1/teardown":
                     _clear_persisted_state_locked()
                 else:
                     _save_persisted_state_locked()
@@ -697,7 +782,14 @@ async def healthz():
     with _lock:
         for scope, _ in contexts:
             counts[scope] += 1
-    return {"status": "ok", "uptime_seconds": int(time.time() - START_TIME), "contexts_loaded": counts}
+    state_storage = "upstash_redis" if SHARED_STATE_READY else ("unconfigured" if IS_VERCEL else ("sqlite_local" if STATE_DB_PATH else "memory"))
+    return {
+        "status": "ok",
+        "uptime_seconds": int(time.time() - START_TIME),
+        "contexts_loaded": counts,
+        "state_storage": state_storage,
+        "stateful_api_ready": SHARED_STATE_READY or not IS_VERCEL,
+    }
 
 
 @app.get("/v1/metadata")
@@ -901,8 +993,13 @@ async def reply(body: ReplyBody):
         return send_once({"action": "send", "body": "Thanks for sharing that. What would be most useful for you to address first?", "cta": "open_ended", "rationale": "Acknowledges the response and asks one concise question to clarify the merchant’s priority."})
 
 
-@app.post("/v1/teardown")
-async def teardown():
+@app.post("/v1/teardown", include_in_schema=False)
+async def teardown(authorization: str | None = Header(default=None)):
+    expected_token = os.getenv("VERA_TEARDOWN_TOKEN", "").strip()
+    if not expected_token or not secrets.compare_digest(authorization or "", f"Bearer {expected_token}"):
+        raise HTTPException(status_code=404, detail="Not found")
+    if IS_VERCEL and not SHARED_STATE_READY:
+        raise HTTPException(status_code=503, detail="Shared state is not configured.")
     with _lock:
         contexts.clear()
         conversations.clear()

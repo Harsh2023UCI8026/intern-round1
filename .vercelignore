@@ -8,4 +8,5 @@ magicpin-ai-challenge
 push*.json
 results.txt
 self_test.py
+shared_state_test.py
 submission.jsonl
