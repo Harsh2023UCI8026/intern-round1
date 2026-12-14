@@ -40,7 +40,7 @@ def main():
     code, body = request("/v1/healthz")
     check(code == 200 and body["status"] == "ok", "healthz")
     code, body = request("/v1/metadata")
-    check(code == 200 and body["version"] == "1.0.0", "metadata")
+    check(code == 200 and body["version"] == "1.1.0", "metadata")
 
     pushed = []
     for scope, folder, id_field in (("category", "categories", "slug"), ("merchant", "merchants", "merchant_id"), ("customer", "customers", "customer_id"), ("trigger", "triggers", "id")):

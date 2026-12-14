@@ -1,0 +1,11 @@
+.git/
+.vercel/
+__pycache__/
+challenge_bundle/
+ctx*.json
+generate_submission.py
+magicpin-ai-challenge
+push*.json
+results.txt
+self_test.py
+submission.jsonl
